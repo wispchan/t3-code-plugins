@@ -33,7 +33,105 @@ const HOST_THEME_TOKEN_MAP = [
 ];
 
 const INFO_TTL_MS = 5 * 60_000;
+const NEGATIVE_INFO_TTL_MS = 3_000;
 const PENDING_TAB_TTL_MS = 60_000;
+
+const RESERVED_ROUTE_SEGMENTS = new Set([
+  "settings",
+  "draft",
+  "projects",
+  "connect",
+  "pair",
+  "guest",
+  "welcome",
+  "approve-agent",
+  "connect-agent",
+  "issues",
+  "pull-requests",
+  "usage",
+  "workflows",
+  "new",
+]);
+
+/** Parses the active `(environmentId, threadId)` from Electron hash or web browser location. */
+export function parseThreadRefFromLocation(
+  loc = typeof window !== "undefined" ? window.location : null,
+) {
+  if (!loc) return null;
+  let rawPath = "";
+  if (typeof loc.hash === "string" && loc.hash.startsWith("#/")) {
+    rawPath = loc.hash.slice(1);
+  } else if (typeof loc.pathname === "string") {
+    rawPath = loc.pathname;
+  }
+  const cleanPath = rawPath.split("?")[0].split("#")[0];
+  const segments = cleanPath.split("/").filter(Boolean);
+  const decode = (segment) => {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      return segment;
+    }
+  };
+  if (segments.length === 3 && segments[0] === "threads") {
+    return { environmentId: decode(segments[1]), threadId: decode(segments[2]) };
+  }
+  if (segments.length === 4 && segments[0] === "linked") {
+    return { environmentId: decode(segments[2]), threadId: decode(segments[3]) };
+  }
+  if (segments.length === 2 && !RESERVED_ROUTE_SEGMENTS.has(segments[0])) {
+    return { environmentId: decode(segments[0]), threadId: decode(segments[1]) };
+  }
+  return null;
+}
+
+const SWARM_LAUNCHER_CSS = `
+.t3-swarm-launcher-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: var(--chat-content-max-width, 48rem);
+  margin: 0 auto 0.5rem auto;
+  padding: 0 0.25rem;
+}
+.t3-swarm-launcher-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.28rem 0.65rem;
+  border-radius: 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--border, currentColor) 70%, transparent);
+  background: color-mix(in srgb, var(--card, transparent) 80%, transparent);
+  color: var(--primary, #60a5fa);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.t3-swarm-launcher-btn:hover {
+  background: color-mix(in srgb, var(--primary, #60a5fa) 12%, var(--card, transparent));
+  border-color: color-mix(in srgb, var(--primary, #60a5fa) 45%, var(--border, transparent));
+}
+.t3-swarm-launcher-btn:focus-visible {
+  outline: 2px solid var(--ring, var(--primary, #60a5fa));
+  outline-offset: 2px;
+}
+.t3-swarm-launcher-icon {
+  width: 0.95rem;
+  height: 0.95rem;
+  flex-shrink: 0;
+  color: #f59e0b;
+}
+`;
+
+const SWARM_LAUNCHER_SVG =
+  '<svg class="t3-swarm-launcher-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<polygon points="12 2 19 6 19 14 12 18 5 14 5 6 12 2"></polygon>' +
+  '<circle cx="12" cy="10" r="2.2" fill="currentColor" stroke="none"></circle>' +
+  '<path d="M5 14l-2 4m16-4l2 4m-9 0v4"></path>' +
+  "</svg>";
 
 /** Parses Antigravity `sidecar://swarm_board/...` or `sidecar://swarm/swarm_board/...` links. */
 export function parseSwarmSidecarHref(href) {
@@ -105,10 +203,12 @@ export function activate(host) {
   const { useEffect, useRef, useState } = React;
 
   const infoCache = new Map(); // key -> { value, expiresAt }
+  const inFlightInfo = new Map(); // key -> Promise
   const pendingTabs = new Map(); // key -> { tab, requestId, expiresAt }
   const autoOpenedKeys = new Set();
   const listeners = new Set();
   let reqSeq = 0;
+  let disposed = false;
 
   const emit = () => {
     for (const fn of [...listeners]) {
@@ -147,28 +247,44 @@ export function activate(host) {
     emit();
   };
 
-  const refreshInfo = async (ref, signal) => {
-    try {
-      const res = await host.http.fetch(
-        ref.environmentId,
-        `/threads/${encodeURIComponent(ref.threadId)}/info`,
-        signal ? { signal } : undefined,
-      );
-      if (!res.ok) return null;
-      const data = await res.json();
-      infoCache.set(threadKey(ref), { value: data, expiresAt: Date.now() + INFO_TTL_MS });
-      emit();
-      if (host.config?.autoOpen === true && data?.available && data.swarmId) {
-        const autoKey = `${threadKey(ref)}:${data.swarmId}`;
-        if (!autoOpenedKeys.has(autoKey)) {
-          autoOpenedKeys.add(autoKey);
-          host.panels.open(ref, "swarm", { proactiveKey: data.swarmId });
+  const refreshInfo = async (ref, signal, { force = false } = {}) => {
+    const key = threadKey(ref);
+    if (!force) {
+      const cached = getCachedInfo(ref);
+      if (cached !== null) return cached;
+      const pending = inFlightInfo.get(key);
+      if (pending) return pending;
+    }
+    const task = (async () => {
+      try {
+        const res = await host.http.fetch(
+          ref.environmentId,
+          `/threads/${encodeURIComponent(ref.threadId)}/info`,
+          signal ? { signal } : undefined,
+        );
+        if (!res.ok) return null;
+        const data = await res.json();
+        const ttl = data?.available ? INFO_TTL_MS : NEGATIVE_INFO_TTL_MS;
+        infoCache.set(key, { value: data, expiresAt: Date.now() + ttl });
+        emit();
+        if (!disposed && host.config?.autoOpen === true && data?.available && data.swarmId) {
+          const autoKey = `${key}:${data.swarmId}`;
+          if (!autoOpenedKeys.has(autoKey)) {
+            autoOpenedKeys.add(autoKey);
+            host.panels.open(ref, "swarm", { proactiveKey: data.swarmId });
+          }
+        }
+        return data;
+      } catch {
+        return null;
+      } finally {
+        if (inFlightInfo.get(key) === task) {
+          inFlightInfo.delete(key);
         }
       }
-      return data;
-    } catch {
-      return null;
-    }
+    })();
+    inFlightInfo.set(key, task);
+    return task;
   };
 
   function ThreadSwarmPanel({ threadRef, workspaceRoot }) {
@@ -199,7 +315,7 @@ export function activate(host) {
       setIframeReady(false);
       (async () => {
         const [freshInfo, access] = await Promise.all([
-          refreshInfo(threadRef, controller.signal),
+          refreshInfo(threadRef, controller.signal, { force: true }),
           host.http.resolveAccess(threadRef.environmentId, true),
         ]);
         if (cancelled) return;
@@ -354,10 +470,135 @@ export function activate(host) {
     };
   });
 
+  const cleanupDom = [];
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
+    host.style?.(SWARM_LAUNCHER_CSS);
+
+    let activeRef = null;
+    const launcherRow = document.createElement("div");
+    launcherRow.dataset.t3SwarmLauncher = "true";
+    launcherRow.className = "t3-swarm-launcher-row";
+
+    const launcherBtn = document.createElement("button");
+    launcherBtn.type = "button";
+    launcherBtn.className = "t3-swarm-launcher-btn";
+    launcherBtn.innerHTML = `${SWARM_LAUNCHER_SVG}<span>Open the Swarm UI</span>`;
+    launcherBtn.addEventListener("click", () => {
+      if (!activeRef) return;
+      host.panels.open(activeRef, "swarm", { activateExisting: true });
+    });
+    launcherRow.appendChild(launcherBtn);
+
+    const removeLauncher = () => {
+      if (launcherRow.parentElement) {
+        launcherRow.parentElement.removeChild(launcherRow);
+      }
+    };
+
+    const syncLauncher = () => {
+      if (disposed) {
+        removeLauncher();
+        return;
+      }
+      const nextRef = parseThreadRefFromLocation(window.location);
+      activeRef = nextRef;
+      if (!nextRef) {
+        removeLauncher();
+        return;
+      }
+      const info = getCachedInfo(nextRef);
+      if (info === null) {
+        removeLauncher();
+        void refreshInfo(nextRef);
+        return;
+      }
+      if (!info.available) {
+        removeLauncher();
+        return;
+      }
+      const composerShell = document.querySelector(
+        '[data-chat-column][data-chat-column-maximized-away="false"] [data-slot="composer-shell"], [data-chat-column]:not([data-chat-column-maximized-away="true"]) [data-slot="composer-shell"]',
+      );
+      if (!composerShell || !composerShell.parentElement) {
+        removeLauncher();
+        return;
+      }
+      if (
+        launcherRow.parentElement !== composerShell.parentElement ||
+        launcherRow.nextSibling !== composerShell
+      ) {
+        composerShell.parentElement.insertBefore(launcherRow, composerShell);
+      }
+    };
+
+    let syncTimer = null;
+    const scheduleSync = () => {
+      if (disposed || syncTimer !== null) return;
+      syncTimer = setTimeout(() => {
+        syncTimer = null;
+        syncLauncher();
+      }, 60);
+    };
+
+    listeners.add(scheduleSync);
+    window.addEventListener("hashchange", scheduleSync);
+    window.addEventListener("popstate", scheduleSync);
+
+    let observer = null;
+    if (typeof MutationObserver !== "undefined" && document.body) {
+      observer = new MutationObserver((records) => {
+        for (const rec of records) {
+          if (rec.target === launcherRow || launcherRow.contains(rec.target)) continue;
+          let onlySelf = true;
+          for (const node of [...rec.addedNodes, ...rec.removedNodes]) {
+            if (node !== launcherRow) {
+              onlySelf = false;
+              break;
+            }
+          }
+          if (!onlySelf) {
+            scheduleSync();
+            return;
+          }
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
+
+    const unsubShells = host.threads?.subscribeShells?.(() => {
+      if (disposed) return;
+      const currentRef = parseThreadRefFromLocation(window.location);
+      if (!currentRef) return;
+      const cached = getCachedInfo(currentRef);
+      if (!cached || !cached.available) {
+        void refreshInfo(currentRef);
+      }
+      scheduleSync();
+    });
+
+    syncLauncher();
+
+    cleanupDom.push(() => {
+      if (syncTimer !== null) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
+      listeners.delete(scheduleSync);
+      window.removeEventListener("hashchange", scheduleSync);
+      window.removeEventListener("popstate", scheduleSync);
+      observer?.disconnect();
+      unsubShells?.();
+      removeLauncher();
+    });
+  }
+
   return () => {
+    disposed = true;
+    for (const fn of cleanupDom) fn();
     unregLink?.();
     listeners.clear();
     infoCache.clear();
+    inFlightInfo.clear();
     pendingTabs.clear();
   };
 }

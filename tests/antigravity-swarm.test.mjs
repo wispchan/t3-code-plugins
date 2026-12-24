@@ -14,6 +14,7 @@ import {
 import {
   parseFileUriToWorkspaceRelativePath,
   parseSwarmSidecarHref,
+  parseThreadRefFromLocation,
 } from "../plugins/antigravity-swarm/web.mjs";
 
 test("parseSwarmSidecarHref handles swarm_board links and sub-tabs", () => {
@@ -103,6 +104,34 @@ app.run();
     pool.dispose();
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("parseThreadRefFromLocation supports Electron hash, web path, popout, and linked routes", () => {
+  assert.deepEqual(
+    parseThreadRefFromLocation({ hash: "#/env-1/thread-abc?foo=1", pathname: "/index.html" }),
+    { environmentId: "env-1", threadId: "thread-abc" },
+  );
+  assert.deepEqual(
+    parseThreadRefFromLocation({ hash: "", pathname: "/env-1/thread-abc" }),
+    { environmentId: "env-1", threadId: "thread-abc" },
+  );
+  assert.deepEqual(
+    parseThreadRefFromLocation({ hash: "#/threads/env-2/thread-pop", pathname: "/" }),
+    { environmentId: "env-2", threadId: "thread-pop" },
+  );
+  assert.deepEqual(
+    parseThreadRefFromLocation({ hash: "#/linked/env-local/env-remote/thread-9", pathname: "/" }),
+    { environmentId: "env-remote", threadId: "thread-9" },
+  );
+  assert.equal(
+    parseThreadRefFromLocation({ hash: "#/settings/plugins", pathname: "/" }),
+    null,
+  );
+  assert.equal(
+    parseThreadRefFromLocation({ hash: "#/draft/draft-1", pathname: "/" }),
+    null,
+  );
+  assert.equal(parseThreadRefFromLocation({ hash: "", pathname: "/" }), null);
 });
 
 test("readDiskSwarmMembersByConversationId parses members.json cleanly", async () => {
