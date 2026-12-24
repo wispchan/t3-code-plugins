@@ -1,0 +1,28 @@
+{
+  "id": "local.antigravity-swarm",
+  "apiVersion": 1,
+  "name": "Antigravity Swarm 面板",
+  "version": "0.1.0",
+  "description": "在右侧面板中嵌入 Antigravity 内置的 swarm_board 实时面板，支持 sidecar:// 链接跳转、深浅色主题同步、成员会话切换及文件预览。",
+  "entries": {
+    "web": "web.mjs",
+    "server": "server.mjs"
+  },
+  "permissions": ["ui", "client:services", "server:http", "server:commands"],
+  "configSchema": [
+    {
+      "key": "idleTtlMinutes",
+      "type": "number",
+      "label": "子进程空闲回收时间（分钟）",
+      "description": "超过该时间无请求后自动停止 swarm_board 本地子进程。",
+      "default": 10
+    },
+    {
+      "key": "autoOpen",
+      "type": "boolean",
+      "label": "检测到 Swarm 时自动打开面板",
+      "description": "进入存在 Swarm 数据的 Antigravity 会话时自动在右侧打开 Swarm 标签页。",
+      "default": false
+    }
+  ]
+}

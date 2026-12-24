@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  createSidecarPool,
+  parseSwarmRouteSubpath,
+  readDiskSwarmMembersByConversationId,
+  rewriteSwarmBoardHiveJs,
+  rewriteSwarmBoardIndexHtml,
+} from "../plugins/antigravity-swarm/server.mjs";
+import {
+  parseFileUriToWorkspaceRelativePath,
+  parseSwarmSidecarHref,
+} from "../plugins/antigravity-swarm/web.mjs";
+
+test("parseSwarmSidecarHref handles swarm_board links and sub-tabs", () => {
+  assert.deepEqual(parseSwarmSidecarHref("sidecar://swarm_board/"), { tab: null });
+  assert.deepEqual(parseSwarmSidecarHref("sidecar://swarm_board/?tab=board"), { tab: "feed" });
+  assert.deepEqual(parseSwarmSidecarHref("sidecar://swarm/swarm_board?tab=graph"), { tab: "graph" });
+  assert.equal(parseSwarmSidecarHref("https://example.com/?tab=feed"), null);
+  assert.equal(parseSwarmSidecarHref("sidecar://other_plugin/"), null);
+});
+
+test("parseFileUriToWorkspaceRelativePath handles POSIX and Windows paths", () => {
+  assert.equal(
+    parseFileUriToWorkspaceRelativePath("file:///home/ke/proj/src/index.ts", "/home/ke/proj"),
+    "src/index.ts",
+  );
+  assert.equal(
+    parseFileUriToWorkspaceRelativePath("file:///C:/repo/app/main.ts", "C:\\repo"),
+    "app/main.ts",
+  );
+  assert.equal(
+    parseFileUriToWorkspaceRelativePath("file:///etc/passwd", "/home/ke/proj"),
+    null,
+  );
+});
+
+test("parseSwarmRouteSubpath blocks path traversal", () => {
+  assert.deepEqual(parseSwarmRouteSubpath("/threads/thread-1/info"), {
+    threadId: "thread-1",
+    subpath: "info",
+  });
+  assert.deepEqual(parseSwarmRouteSubpath("/threads/thread-1/"), {
+    threadId: "thread-1",
+    subpath: "",
+  });
+  assert.equal(parseSwarmRouteSubpath("/threads/../secret/info"), null);
+  assert.equal(parseSwarmRouteSubpath("/other/path"), null);
+});
+
+test("rewriteSwarmBoardIndexHtml and rewriteSwarmBoardHiveJs inject preload and ticket", () => {
+  const html = '<html><head><script src="/preload.js"></script><link href="/styles.css"></head></html>';
+  const rewritten = rewriteSwarmBoardIndexHtml(html, "conv-123", "ticket-abc");
+  assert.ok(rewritten.includes('conversationId: "conv-123"'));
+  assert.ok(rewritten.includes('href="./styles.css?wsTicket=ticket-abc"'));
+  assert.ok(!rewritten.includes('<script src="/preload.js"></script>'));
+
+  const hiveInput =
+    "const tok=new URLSearchParams(location.search).get('token')||''; const el={src:`/api/frame?f=1&token=${encodeURIComponent(tok)}`};";
+  const hiveOut = rewriteSwarmBoardHiveJs(hiveInput);
+  assert.equal(hiveOut.matched, true);
+  assert.ok(hiveOut.js.includes("window.__T3_SWARM_AUTH_TICKET__"));
+  assert.ok(hiveOut.js.includes("./api/frame?"));
+  assert.ok(hiveOut.js.includes("&wsTicket=${encodeURIComponent(tok)}"));
+});
+
+test("createSidecarPool runs virtual sidecar_sdk shim and cleans up", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "t3-swarm-pool-test-"));
+  const entryPath = path.join(tmpDir, "main.mjs");
+  await fsp.writeFile(
+    entryPath,
+    `
+import { SidecarApp, Response } from "sidecar_sdk";
+const app = new SidecarApp();
+app.page("/", async () => "<html><body>ok</body></html>");
+app.api("/api/ping", async (q) => ({ ok: true, q }));
+app.api("/api/raw", async () => new Response("pong", { contentType: "text/plain" }));
+app.run();
+`,
+    "utf8",
+  );
+  const pool = createSidecarPool({ idleTtlMs: 30_000 });
+  try {
+    const sidecar = await pool.acquire(tmpDir, entryPath);
+    const unauth = await fetch(`http://127.0.0.1:${sidecar.port}/api/ping`);
+    assert.equal(unauth.status, 401);
+
+    const ok = await fetch(`http://127.0.0.1:${sidecar.port}/api/ping?conversationId=c1`, {
+      headers: { "x-t3-swarm-token": sidecar.token },
+    });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), { ok: true, q: { conversationId: "c1" } });
+
+    const raw = await fetch(`http://127.0.0.1:${sidecar.port}/api/raw`, {
+      headers: { "x-t3-swarm-token": sidecar.token },
+    });
+    assert.equal(await raw.text(), "pong");
+  } finally {
+    pool.dispose();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("readDiskSwarmMembersByConversationId parses members.json cleanly", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "t3-swarm-members-test-"));
+  const realRoot = fs.realpathSync(tmpDir);
+  const swarmDir = path.join(realRoot, "antigravity-acp", "brain", "conv-root-1", ".system_generated", "swarm");
+  await fsp.mkdir(swarmDir, { recursive: true });
+  await fsp.writeFile(
+    path.join(swarmDir, "members.json"),
+    JSON.stringify({ members: [{ name: "worker-1", conversationId: "conv-child-1" }] }),
+    "utf8",
+  );
+  try {
+    const map = await readDiskSwarmMembersByConversationId(realRoot, "conv-root-1");
+    assert.deepEqual(map.get("conv-child-1"), { name: "worker-1", conversationId: "conv-child-1" });
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

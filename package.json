@@ -1,0 +1,17 @@
+{
+  "name": "t3-code-plugins",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Personal T3 Code plugins (sidechat-status, antigravity-swarm) for t3-code-plugin host.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "link": "node scripts/link-plugins.mjs link",
+    "unlink": "node scripts/link-plugins.mjs unlink",
+    "status": "node scripts/link-plugins.mjs status"
+  },
+  "exports": {
+    "./sdk": "./sdk/index.mjs"
+  }
+}

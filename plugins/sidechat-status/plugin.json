@@ -1,0 +1,27 @@
+{
+  "id": "local.sidechat-status",
+  "apiVersion": 1,
+  "name": "侧聊工作状态",
+  "version": "0.1.0",
+  "description": "当会话中有侧聊（Side chat）正在运行时，将父会话顶入侧边栏「工作中」分组并显示状态标签与未读计数；父会话已收尾时自动捞回活跃区。",
+  "entries": {
+    "web": "web.mjs"
+  },
+  "permissions": ["ui", "client:services"],
+  "configSchema": [
+    {
+      "key": "autoUnsettle",
+      "type": "boolean",
+      "label": "侧聊启动时自动取消父会话收尾",
+      "description": "当父会话处于已收尾（Settled）状态且其侧聊开始运行时，自动将父会话捞回活跃区。",
+      "default": true
+    },
+    {
+      "key": "label",
+      "type": "string",
+      "label": "自定义状态文案（留空自动跟随语言）",
+      "description": "默认中文显示「侧聊中」，英文显示 Side chat。",
+      "default": ""
+    }
+  ]
+}
