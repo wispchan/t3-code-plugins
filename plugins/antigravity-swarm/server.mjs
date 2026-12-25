@@ -391,15 +391,24 @@ export async function readDiskSwarmMembersByConversationId(profileRoot, rootSess
   }
   const members = parsed?.members;
   if (!members) return byConv;
-  const list = Array.isArray(members) ? members : Object.values(members);
-  for (const member of list) {
+  const entries = Array.isArray(members)
+    ? members.map((member) => [null, member])
+    : typeof members === "object"
+      ? Object.entries(members)
+      : [];
+  for (const [keyName, member] of entries) {
     if (!member || typeof member !== "object") continue;
     const convId = typeof member.conversationId === "string"
       ? member.conversationId
       : typeof member.conversation_id === "string"
         ? member.conversation_id
         : null;
-    const name = typeof member.name === "string" ? member.name : null;
+    const name =
+      typeof member.name === "string" && member.name.trim()
+        ? member.name.trim()
+        : typeof keyName === "string" && keyName.trim()
+          ? keyName.trim()
+          : null;
     if (convId && name) {
       byConv.set(convId, { name, conversationId: convId });
     }

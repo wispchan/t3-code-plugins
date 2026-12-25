@@ -85,42 +85,107 @@ export function parseThreadRefFromLocation(
   return null;
 }
 
+const SWARM_PROMPT_RE = /(?:^|\s)\/[\u200b\u2060\ufeff]*swarm(?:\s|$|[.,!?:;，。！？：；])/i;
+const SWARM_TOOL_NAME_RE = /(?:^|[_:.\/-])swarm(?:_board)?$/i;
+
+/** Returns true if a user message text invokes `/swarm`. */
+export function isSwarmPromptText(text) {
+  return typeof text === "string" && SWARM_PROMPT_RE.test(text);
+}
+
+/** Returns true if a tool call name belongs to Antigravity's swarm tool. */
+export function isSwarmToolName(toolName) {
+  return typeof toolName === "string" && SWARM_TOOL_NAME_RE.test(toolName.trim());
+}
+
+/**
+ * Given a thread's `visibleTurnItems`, returns the set of `messageId`s for the final
+ * non-async assistant reply of every turn that invoked `/swarm` (via prompt or `swarm` tool).
+ */
+export function findSwarmAssistantMessageIds(visibleTurnItems) {
+  const result = new Set();
+  if (!Array.isArray(visibleTurnItems) || visibleTurnItems.length === 0) {
+    return result;
+  }
+
+  /** @type {Array<{ hasSwarm: boolean, lastAssistantMessageId: string | null }>} */
+  const turns = [];
+  let currentTurn = null;
+
+  for (const projected of visibleTurnItems) {
+    const item = projected?.item ?? projected;
+    if (!item || typeof item !== "object") continue;
+
+    if (item.type === "user_message") {
+      currentTurn = {
+        hasSwarm: isSwarmPromptText(item.text),
+        lastAssistantMessageId: null,
+      };
+      turns.push(currentTurn);
+      continue;
+    }
+
+    if (!currentTurn) {
+      currentTurn = { hasSwarm: false, lastAssistantMessageId: null };
+      turns.push(currentTurn);
+    }
+
+    if (item.type === "dynamic_tool" && isSwarmToolName(item.toolName)) {
+      currentTurn.hasSwarm = true;
+    } else if (
+      item.type === "assistant_message" &&
+      item.delivery !== "async" &&
+      typeof item.messageId === "string" &&
+      item.messageId.length > 0
+    ) {
+      currentTurn.lastAssistantMessageId = item.messageId;
+    }
+  }
+
+  for (const turn of turns) {
+    if (turn.hasSwarm && turn.lastAssistantMessageId) {
+      result.add(turn.lastAssistantMessageId);
+    }
+  }
+  return result;
+}
+
 const SWARM_LAUNCHER_CSS = `
-.t3-swarm-launcher-row {
+.t3-swarm-inline-row {
   display: flex;
   align-items: center;
-  width: 100%;
-  max-width: var(--chat-content-max-width, 48rem);
-  margin: 0 auto 0.5rem auto;
-  padding: 0 0.25rem;
+  margin-top: 0.6rem;
+  margin-bottom: 0.15rem;
 }
-.t3-swarm-launcher-btn {
+.t3-swarm-inline-btn {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-  padding: 0.28rem 0.65rem;
-  border-radius: 0.5rem;
-  border: 1px solid color-mix(in srgb, var(--border, currentColor) 70%, transparent);
-  background: color-mix(in srgb, var(--card, transparent) 80%, transparent);
+  gap: 0.4rem;
+  padding: 0.18rem 0.4rem;
+  margin-left: -0.4rem;
+  border: 0;
+  border-radius: 0.4rem;
+  background: transparent;
   color: var(--primary, #60a5fa);
-  font-size: 0.8125rem;
+  font-size: 0.875rem;
   font-weight: 500;
-  line-height: 1.25;
+  line-height: 1.4;
   cursor: pointer;
   user-select: none;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, opacity 120ms ease;
 }
-.t3-swarm-launcher-btn:hover {
-  background: color-mix(in srgb, var(--primary, #60a5fa) 12%, var(--card, transparent));
-  border-color: color-mix(in srgb, var(--primary, #60a5fa) 45%, var(--border, transparent));
+.t3-swarm-inline-btn:hover {
+  background: color-mix(in srgb, var(--primary, #60a5fa) 10%, transparent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
-.t3-swarm-launcher-btn:focus-visible {
+.t3-swarm-inline-btn:focus-visible {
   outline: 2px solid var(--ring, var(--primary, #60a5fa));
   outline-offset: 2px;
 }
 .t3-swarm-launcher-icon {
-  width: 0.95rem;
-  height: 0.95rem;
+  width: 1rem;
+  height: 1rem;
   flex-shrink: 0;
   color: #f59e0b;
 }
@@ -441,15 +506,24 @@ export function activate(host) {
         if (msg.type === "t3:swarm:open-conversation") {
           const convId = String(msg.conversationId ?? "");
           if (!convId) return;
-          const latest = getCachedInfo(threadRef);
-          const targetThreadId = latest?.memberThreads?.[convId];
-          if (convId === latest?.swarmId || targetThreadId === threadRef.threadId) {
-            host.rightPanel.focusMainComposer();
-          } else if (targetThreadId) {
-            host.rightPanel.openThread(threadRef, targetThreadId);
-          } else {
-            host.toast?.info?.("未找到对应的子代理会话");
-          }
+          const tryOpen = (snapshot) => {
+            const targetThreadId = snapshot?.memberThreads?.[convId];
+            if (convId === snapshot?.swarmId || targetThreadId === threadRef.threadId) {
+              host.rightPanel.focusMainComposer();
+              return true;
+            }
+            if (targetThreadId) {
+              host.rightPanel.openThread(threadRef, targetThreadId);
+              return true;
+            }
+            return false;
+          };
+          if (tryOpen(getCachedInfo(threadRef))) return;
+          void refreshInfo(threadRef, undefined, { force: true }).then((fresh) => {
+            if (!tryOpen(fresh)) {
+              host.toast?.info?.("未找到对应的子代理会话");
+            }
+          });
           return;
         }
         if (msg.type === "t3:swarm:open-file") {
@@ -527,60 +601,105 @@ export function activate(host) {
   if (typeof window !== "undefined" && typeof document !== "undefined") {
     host.style?.(SWARM_LAUNCHER_CSS);
 
+    let entitiesMod = null;
+    let entitiesLoadStarted = false;
+    const ensureEntitiesModule = () => {
+      if (entitiesMod || entitiesLoadStarted || !host.modules?.load) return;
+      entitiesLoadStarted = true;
+      void host.modules
+        .load("state/entities")
+        .then((mod) => {
+          entitiesMod = mod;
+          scheduleSync();
+        })
+        .catch(() => {
+          entitiesMod = null;
+        });
+    };
+
+    const showOpenButton = host.config?.showOpenButton !== false;
     let activeRef = null;
-    const launcherRow = document.createElement("div");
-    launcherRow.dataset.t3SwarmLauncher = "true";
-    launcherRow.className = "t3-swarm-launcher-row";
 
-    const launcherBtn = document.createElement("button");
-    launcherBtn.type = "button";
-    launcherBtn.className = "t3-swarm-launcher-btn";
-    launcherBtn.innerHTML = `${SWARM_LAUNCHER_SVG}<span>Open the Swarm UI</span>`;
-    launcherBtn.addEventListener("click", () => {
-      if (!activeRef) return;
-      host.panels.open(activeRef, "swarm", { activateExisting: true });
-    });
-    launcherRow.appendChild(launcherBtn);
-
-    const removeLauncher = () => {
-      if (launcherRow.parentElement) {
-        launcherRow.parentElement.removeChild(launcherRow);
+    const removeAllInlineButtons = () => {
+      for (const node of document.querySelectorAll("[data-t3-swarm-inline-link]")) {
+        node.remove();
       }
+    };
+
+    const createInlineRow = (messageId) => {
+      const row = document.createElement("div");
+      row.dataset.t3SwarmInlineLink = messageId;
+      row.className = "t3-swarm-inline-row";
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "t3-swarm-inline-btn";
+      btn.innerHTML = `${SWARM_LAUNCHER_SVG}<span>Open the Swarm UI</span>`;
+      btn.addEventListener("click", () => {
+        if (!activeRef) return;
+        host.panels.open(activeRef, "swarm", { activateExisting: true });
+      });
+      row.appendChild(btn);
+      return row;
     };
 
     const syncLauncher = () => {
       if (disposed) {
-        removeLauncher();
+        removeAllInlineButtons();
         return;
       }
       const nextRef = parseThreadRefFromLocation(window.location);
       activeRef = nextRef;
       if (!nextRef) {
-        removeLauncher();
+        removeAllInlineButtons();
         return;
       }
       const info = getCachedInfo(nextRef);
       if (info === null) {
-        removeLauncher();
+        removeAllInlineButtons();
         void refreshInfo(nextRef);
         return;
       }
-      if (!info.available) {
-        removeLauncher();
+      if (!info.available || !showOpenButton) {
+        removeAllInlineButtons();
         return;
       }
-      const composerShell = document.querySelector(
-        '[data-chat-column][data-chat-column-maximized-away="false"] [data-slot="composer-shell"], [data-chat-column]:not([data-chat-column-maximized-away="true"]) [data-slot="composer-shell"]',
+
+      ensureEntitiesModule();
+      const readTurnItems = entitiesMod?.readThreadTurnItems;
+      const turnItems = typeof readTurnItems === "function" ? readTurnItems(nextRef) : [];
+      const targetMessageIds = findSwarmAssistantMessageIds(turnItems);
+
+      if (targetMessageIds.size === 0) {
+        removeAllInlineButtons();
+        return;
+      }
+
+      // Remove inline buttons that do not belong to the active target message IDs.
+      for (const existing of document.querySelectorAll("[data-t3-swarm-inline-link]")) {
+        const msgId = existing.getAttribute("data-t3-swarm-inline-link");
+        const hostRow = existing.closest(
+          '[data-timeline-row-kind="message"][data-message-role="assistant"]',
+        );
+        if (!msgId || !targetMessageIds.has(msgId) || hostRow?.getAttribute("data-message-id") !== msgId) {
+          existing.remove();
+        }
+      }
+
+      // Mount an inline button right after the reply markdown block on each matching assistant row.
+      const assistantRows = document.querySelectorAll(
+        '[data-chat-column] [data-timeline-row-kind="message"][data-message-role="assistant"][data-message-id]',
       );
-      if (!composerShell || !composerShell.parentElement) {
-        removeLauncher();
-        return;
-      }
-      if (
-        launcherRow.parentElement !== composerShell.parentElement ||
-        launcherRow.nextSibling !== composerShell
-      ) {
-        composerShell.parentElement.insertBefore(launcherRow, composerShell);
+      for (const rowEl of assistantRows) {
+        const msgId = rowEl.getAttribute("data-message-id");
+        if (!msgId || !targetMessageIds.has(msgId)) continue;
+        const textContainer = rowEl.querySelector('[data-thread-find-text="true"]');
+        if (!textContainer || !textContainer.parentElement) continue;
+        const existing = textContainer.parentElement.querySelector(
+          `:scope > [data-t3-swarm-inline-link="${CSS.escape(msgId)}"]`,
+        );
+        if (existing) continue;
+        textContainer.insertAdjacentElement("afterend", createInlineRow(msgId));
       }
     };
 
@@ -599,12 +718,17 @@ export function activate(host) {
 
     let observer = null;
     if (typeof MutationObserver !== "undefined" && document.body) {
+      const isSwarmNode = (node) =>
+        node instanceof Element &&
+        (node.hasAttribute("data-t3-swarm-inline-link") ||
+          node.closest?.("[data-t3-swarm-inline-link]") !== null);
+
       observer = new MutationObserver((records) => {
         for (const rec of records) {
-          if (rec.target === launcherRow || launcherRow.contains(rec.target)) continue;
+          if (isSwarmNode(rec.target)) continue;
           let onlySelf = true;
           for (const node of [...rec.addedNodes, ...rec.removedNodes]) {
-            if (node !== launcherRow) {
+            if (!isSwarmNode(node)) {
               onlySelf = false;
               break;
             }
@@ -629,6 +753,7 @@ export function activate(host) {
       scheduleSync();
     });
 
+    ensureEntitiesModule();
     syncLauncher();
 
     cleanupDom.push(() => {
@@ -641,7 +766,7 @@ export function activate(host) {
       window.removeEventListener("popstate", scheduleSync);
       observer?.disconnect();
       unsubShells?.();
-      removeLauncher();
+      removeAllInlineButtons();
     });
   }
 

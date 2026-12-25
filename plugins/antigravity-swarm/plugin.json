@@ -18,6 +18,13 @@
       "default": 10
     },
     {
+      "key": "showOpenButton",
+      "type": "boolean",
+      "label": "在 /swarm 回复末尾显示「Open the Swarm UI」按钮",
+      "description": "在调用 /swarm 的对话回复末尾显示一键打开右侧 Swarm 看板的按钮。",
+      "default": true
+    },
+    {
       "key": "autoOpen",
       "type": "boolean",
       "label": "检测到 Swarm 时自动打开面板",

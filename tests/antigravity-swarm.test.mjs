@@ -14,6 +14,9 @@ import {
 } from "../plugins/antigravity-swarm/server.mjs";
 import {
   describeUnavailableSwarm,
+  findSwarmAssistantMessageIds,
+  isSwarmPromptText,
+  isSwarmToolName,
   parseFileUriToWorkspaceRelativePath,
   parseSwarmSidecarHref,
   parseThreadRefFromLocation,
@@ -136,6 +139,32 @@ test("parseThreadRefFromLocation supports Electron hash, web path, popout, and l
   assert.equal(parseThreadRefFromLocation({ hash: "", pathname: "/" }), null);
 });
 
+test("findSwarmAssistantMessageIds targets only final assistant replies of /swarm turns", () => {
+  assert.equal(isSwarmPromptText("/swarm 帮我调研"), true);
+  assert.equal(isSwarmPromptText("请用 /\u2060swarm 跑一下"), true);
+  assert.equal(isSwarmPromptText("普通追问，不带命令"), false);
+  assert.equal(isSwarmToolName("swarm"), true);
+  assert.equal(isSwarmToolName("read_file"), false);
+
+  const items = [
+    // Turn 1: /swarm prompt interrupted on r1, resumed on r1-resume without new user_message
+    { item: { type: "user_message", runId: "r1", messageId: "u1", text: "/swarm 帮我起三个子代理" } },
+    { item: { type: "assistant_message", runId: "r1-resume", messageId: "a1-progress", text: "已启动..." } },
+    { item: { type: "assistant_message", runId: "r1-resume", messageId: "a1-final", text: "全部完成。" } },
+    { item: { type: "assistant_message", runId: "r1-resume", messageId: "a1-async", delivery: "async", text: "note" } },
+    // Turn 2: normal follow-up (should NOT get button)
+    { item: { type: "user_message", runId: "r2", messageId: "u2", text: "用中文讲一下 Tier-1" } },
+    { item: { type: "assistant_message", runId: "r2", messageId: "a2-final", text: "好的..." } },
+    // Turn 3: tool-invoked swarm without /swarm in prompt
+    { item: { type: "user_message", runId: "r3", messageId: "u3", text: "继续让刚才的团队补充检查" } },
+    { item: { type: "dynamic_tool", runId: "r3", toolName: "swarm" } },
+    { item: { type: "assistant_message", runId: "r3", messageId: "a3-final", text: "补充检查完成" } },
+  ];
+
+  const ids = findSwarmAssistantMessageIds(items);
+  assert.deepEqual([...ids].sort(), ["a1-final", "a3-final"]);
+});
+
 test("describeUnavailableSwarm distinguishes 404/auth/http/network from empty swarm", () => {
   const notInstalled = describeUnavailableSwarm({
     available: false,
@@ -162,7 +191,7 @@ test("supportsRegisterHooksVersion enforces Node >= 22.15.0", () => {
   assert.equal(supportsRegisterHooksVersion("v26.14.0"), true);
 });
 
-test("readDiskSwarmMembersByConversationId parses members.json cleanly", async () => {
+test("readDiskSwarmMembersByConversationId parses both array and object-keyed members.json", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "t3-swarm-members-test-"));
   const realRoot = fs.realpathSync(tmpDir);
   const swarmDir = path.join(realRoot, "antigravity-acp", "brain", "conv-root-1", ".system_generated", "swarm");
@@ -172,9 +201,24 @@ test("readDiskSwarmMembersByConversationId parses members.json cleanly", async (
     JSON.stringify({ members: [{ name: "worker-1", conversationId: "conv-child-1" }] }),
     "utf8",
   );
+  const swarmDirObj = path.join(realRoot, "antigravity-acp", "brain", "conv-root-2", ".system_generated", "swarm");
+  await fsp.mkdir(swarmDirObj, { recursive: true });
+  await fsp.writeFile(
+    path.join(swarmDirObj, "members.json"),
+    JSON.stringify({
+      title: "Live Swarm",
+      members: {
+        coordinator: { conversation_id: "conv-root-2", role: "coordinator" },
+        "product-api-auditor": { conversation_id: "conv-child-2", role: "worker" },
+      },
+    }),
+    "utf8",
+  );
   try {
-    const map = await readDiskSwarmMembersByConversationId(realRoot, "conv-root-1");
-    assert.deepEqual(map.get("conv-child-1"), { name: "worker-1", conversationId: "conv-child-1" });
+    const map1 = await readDiskSwarmMembersByConversationId(realRoot, "conv-root-1");
+    assert.deepEqual(map1.get("conv-child-1"), { name: "worker-1", conversationId: "conv-child-1" });
+    const map2 = await readDiskSwarmMembersByConversationId(realRoot, "conv-root-2");
+    assert.deepEqual(map2.get("conv-child-2"), { name: "product-api-auditor", conversationId: "conv-child-2" });
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
