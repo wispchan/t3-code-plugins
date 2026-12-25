@@ -182,6 +182,39 @@ export function parseFileUriToWorkspaceRelativePath(uri, workspaceRoot) {
   return normalizedFile.slice(rootCmp.length + 1);
 }
 
+/** Describes why Swarm UI is unavailable for a thread, distinguishing 404/auth/network from empty swarm. */
+export function describeUnavailableSwarm(info) {
+  if (info?.errorCode === "not-installed") {
+    return {
+      title: "当前环境未启用 Swarm 服务端插件",
+      detail:
+        "该环境未安装插件补丁（t3-code-plugin）或未启用 local.antigravity-swarm 服务端插件（HTTP 404）。请先在该环境更新服务端并安装此插件。",
+    };
+  }
+  if (info?.errorCode === "unauthorized") {
+    return {
+      title: "无权访问当前环境的 Swarm 接口",
+      detail: `当前会话鉴权失败（HTTP ${info.status ?? 401}），请刷新页面或重新连接该环境后重试。`,
+    };
+  }
+  if (info?.errorCode === "http-error") {
+    return {
+      title: "Swarm 服务端接口返回错误",
+      detail: `请求 Swarm 信息返回 HTTP ${info.status ?? "错误"}，请检查目标环境的 T3 Server 日志。`,
+    };
+  }
+  if (info?.errorCode === "network-error") {
+    return {
+      title: "无法连接到目标环境的 Swarm 服务",
+      detail: info.message || "网络请求失败，请确认目标环境在线。",
+    };
+  }
+  return {
+    title: "当前会话没有 Swarm 数据",
+    detail: "在 Antigravity 会话中运行 /swarm 后，此处会展示实时看板。",
+  };
+}
+
 function collectSwarmThemeTokens() {
   if (typeof window === "undefined" || !window.getComputedStyle) return {};
   const styles = window.getComputedStyle(document.documentElement);
@@ -262,7 +295,18 @@ export function activate(host) {
           `/threads/${encodeURIComponent(ref.threadId)}/info`,
           signal ? { signal } : undefined,
         );
-        if (!res.ok) return null;
+        if (!res.ok) {
+          const errorCode =
+            res.status === 404
+              ? "not-installed"
+              : res.status === 401 || res.status === 403
+                ? "unauthorized"
+                : "http-error";
+          const failed = { available: false, errorCode, status: res.status };
+          infoCache.set(key, { value: failed, expiresAt: Date.now() + NEGATIVE_INFO_TTL_MS });
+          emit();
+          return failed;
+        }
         const data = await res.json();
         const ttl = data?.available ? INFO_TTL_MS : NEGATIVE_INFO_TTL_MS;
         infoCache.set(key, { value: data, expiresAt: Date.now() + ttl });
@@ -275,8 +319,16 @@ export function activate(host) {
           }
         }
         return data;
-      } catch {
-        return null;
+      } catch (err) {
+        if (err?.name === "AbortError") return null;
+        const failed = {
+          available: false,
+          errorCode: "network-error",
+          message: err instanceof Error ? err.message : String(err),
+        };
+        infoCache.set(key, { value: failed, expiresAt: Date.now() + NEGATIVE_INFO_TTL_MS });
+        emit();
+        return failed;
       } finally {
         if (inFlightInfo.get(key) === task) {
           inFlightInfo.delete(key);
@@ -423,11 +475,12 @@ export function activate(host) {
     }
 
     if (!info?.available || !frozenSrc) {
+      const msg = describeUnavailableSwarm(info);
       return h(
         "div",
         { className: "flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground" },
-        h("p", { className: "font-medium text-foreground text-sm" }, "当前会话没有 Swarm 数据"),
-        h("p", null, "在 Antigravity 会话中运行 /swarm 后，此处会展示实时看板。"),
+        h("p", { className: "font-medium text-foreground text-sm" }, msg.title),
+        h("p", { className: "max-w-xs" }, msg.detail),
       );
     }
 

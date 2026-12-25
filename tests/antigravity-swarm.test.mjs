@@ -12,6 +12,7 @@ import {
   rewriteSwarmBoardIndexHtml,
 } from "../plugins/antigravity-swarm/server.mjs";
 import {
+  describeUnavailableSwarm,
   parseFileUriToWorkspaceRelativePath,
   parseSwarmSidecarHref,
   parseThreadRefFromLocation,
@@ -132,6 +133,23 @@ test("parseThreadRefFromLocation supports Electron hash, web path, popout, and l
     null,
   );
   assert.equal(parseThreadRefFromLocation({ hash: "", pathname: "/" }), null);
+});
+
+test("describeUnavailableSwarm distinguishes 404/auth/http/network from empty swarm", () => {
+  const notInstalled = describeUnavailableSwarm({
+    available: false,
+    errorCode: "not-installed",
+    status: 404,
+  });
+  assert.match(notInstalled.detail, /插件补丁/);
+  assert.match(notInstalled.detail, /local\.antigravity-swarm/);
+  assert.match(notInstalled.detail, /404/);
+
+  const unauth = describeUnavailableSwarm({ available: false, errorCode: "unauthorized", status: 401 });
+  assert.match(unauth.detail, /401/);
+
+  const empty = describeUnavailableSwarm({ available: false });
+  assert.equal(empty.title, "当前会话没有 Swarm 数据");
 });
 
 test("readDiskSwarmMembersByConversationId parses members.json cleanly", async () => {
