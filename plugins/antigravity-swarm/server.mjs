@@ -12,13 +12,80 @@
 
 import * as childProcess from "node:child_process";
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as sea from "node:sea";
 
 const NATIVE_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const START_TIMEOUT_MS = 10_000;
 const MAX_MEMBERS_BYTES = 8 * 1024 * 1024;
+const NODE_SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)/;
+
+/** Returns true if a Node version string supports `module.registerHooks` (>= 22.15.0). */
+export function supportsRegisterHooksVersion(versionText) {
+  const m = NODE_SEMVER_RE.exec(String(versionText ?? "").trim());
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  return major > 22 || (major === 22 && minor >= 15);
+}
+
+let cachedSeaNodeBinary = null;
+
+function listNewestNodeUnder(dir, subdirPattern) {
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const hits = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (subdirPattern && !subdirPattern.test(entry.name)) continue;
+      const bin = path.join(dir, entry.name, "bin", "node");
+      if (fs.existsSync(bin)) hits.push({ name: entry.name, bin });
+    }
+    hits.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
+    return hits.map((h) => h.bin);
+  } catch {
+    return [];
+  }
+}
+
+export function resolveSidecarNodeBinary() {
+  if (process.versions.electron || typeof sea.isSea !== "function" || !sea.isSea()) {
+    return process.execPath;
+  }
+  if (cachedSeaNodeBinary) return cachedSeaNodeBinary;
+
+  const home = os.homedir();
+  const candidates = [
+    process.env.T3_SWARM_NODE_BIN,
+    "node",
+    ...listNewestNodeUnder(path.join(home, ".nvm", "versions", "node")),
+    ...listNewestNodeUnder(path.join(home, ".cache", "t3-code-plugin", "build-cache", "toolchains"), /^node-/),
+    ...listNewestNodeUnder(path.join(home, ".cache", "t3-code-no-telemetry", "build-cache", "toolchains"), /^node-/),
+    path.join(home, ".volta", "bin", "node"),
+    path.join(home, ".fnm", "current", "bin", "node"),
+    "/usr/local/bin/node",
+  ].filter((c) => typeof c === "string" && c.trim().length > 0);
+
+  for (const cand of candidates) {
+    try {
+      const out = childProcess.execFileSync(cand, ["-v"], {
+        encoding: "utf8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (supportsRegisterHooksVersion(out)) {
+        cachedSeaNodeBinary = cand;
+        return cand;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return "node";
+}
 
 export const SIDECAR_SDK_LAUNCHER = `
 import * as module from "node:module";
@@ -401,10 +468,7 @@ export function createSidecarPool({ idleTtlMs = 10 * 60_000 } = {}) {
   const spawnOne = (appDataDir, sidecarEntryPath) =>
     new Promise((resolve, reject) => {
       const token = crypto.randomBytes(24).toString("hex");
-      const nodeBinary =
-        !process.versions.electron && typeof sea.isSea === "function" && sea.isSea()
-          ? "node"
-          : process.execPath;
+      const nodeBinary = resolveSidecarNodeBinary();
       const child = childProcess.spawn(
         nodeBinary,
         ["--input-type=module", "-e", SIDECAR_SDK_LAUNCHER],

@@ -10,6 +10,7 @@ import {
   readDiskSwarmMembersByConversationId,
   rewriteSwarmBoardHiveJs,
   rewriteSwarmBoardIndexHtml,
+  supportsRegisterHooksVersion,
 } from "../plugins/antigravity-swarm/server.mjs";
 import {
   describeUnavailableSwarm,
@@ -150,6 +151,15 @@ test("describeUnavailableSwarm distinguishes 404/auth/http/network from empty sw
 
   const empty = describeUnavailableSwarm({ available: false });
   assert.equal(empty.title, "当前会话没有 Swarm 数据");
+});
+
+test("supportsRegisterHooksVersion enforces Node >= 22.15.0", () => {
+  assert.equal(supportsRegisterHooksVersion("v18.19.1"), false);
+  assert.equal(supportsRegisterHooksVersion("v20.19.0"), false);
+  assert.equal(supportsRegisterHooksVersion("v22.14.9"), false);
+  assert.equal(supportsRegisterHooksVersion("v22.15.0"), true);
+  assert.equal(supportsRegisterHooksVersion("v22.22.2"), true);
+  assert.equal(supportsRegisterHooksVersion("v26.14.0"), true);
 });
 
 test("readDiskSwarmMembersByConversationId parses members.json cleanly", async () => {
